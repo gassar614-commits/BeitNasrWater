@@ -1,0 +1,250 @@
+package com.example.webviewapp
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.os.Environment
+import android.util.Base64
+import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var webView: WebView
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private val fileChooserLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val results: Array<Uri>? = if (result.resultCode == RESULT_OK) {
+                result.data?.data?.let { arrayOf(it) }
+            } else {
+                null
+            }
+            filePathCallback?.onReceiveValue(results)
+            filePathCallback = null
+        }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        webView = WebView(this)
+        setContentView(webView)
+
+        with(webView.settings) {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            allowFileAccess = true
+            allowContentAccess = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        }
+
+        webView.addJavascriptInterface(WebAppBridge(), "AndroidBridge")
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val url = request?.url?.toString() ?: return false
+                if (url.startsWith("file:///android_asset/") ||
+                    url.startsWith("data:") ||
+                    url.startsWith("blob:")
+                ) {
+                    return false
+                }
+                return try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                this@MainActivity.filePathCallback?.onReceiveValue(null)
+                this@MainActivity.filePathCallback = filePathCallback
+
+                return try {
+                    val intent = fileChooserParams?.createIntent()
+                        ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (_: Exception) {
+                    this@MainActivity.filePathCallback = null
+                    false
+                }
+            }
+        }
+
+        webView.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+            try {
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                if (url.startsWith("data:")) {
+                    val commaIndex = url.indexOf(",")
+                    if (commaIndex != -1) {
+                        val header = url.substring(0, commaIndex)
+                        val body = url.substring(commaIndex + 1)
+                        val bytes = if (header.contains("base64", ignoreCase = true)) {
+                            Base64.decode(body, Base64.DEFAULT)
+                        } else {
+                            Uri.decode(body).toByteArray(Charsets.UTF_8)
+                        }
+                        val saved = saveBytesToExportDir(fileName, bytes)
+                        Toast.makeText(
+                            this,
+                            "تم حفظ الملف: ${saved.name}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "تعذر تحميل الملف: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        })
+
+        if (savedInstanceState == null) {
+            webView.loadUrl("file:///android_asset/index.html")
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+    }
+
+    private fun saveBytesToExportDir(fileName: String, bytes: ByteArray): File {
+        val cleanName = fileName.replace(Regex("[^a-zA-Z0-9._\\-\\u0600-\\u06FF]"), "_")
+        val baseDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        if (!baseDir.exists()) baseDir.mkdirs()
+        val outFile = File(baseDir, cleanName)
+        FileOutputStream(outFile).use { it.write(bytes) }
+        return outFile
+    }
+
+    private fun shareFile(file: File, mimeType: String) {
+        val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType.ifBlank { "*/*" }
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(shareIntent, "مشاركة الملف"))
+    }
+
+    inner class WebAppBridge {
+
+        @JavascriptInterface
+        fun shareText(text: String, title: String = "مشاركة") {
+            runOnUiThread {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                startActivity(Intent.createChooser(intent, title))
+            }
+        }
+
+        @JavascriptInterface
+        fun saveFile(fileName: String, content: String, isBase64: Boolean = false) {
+            runOnUiThread {
+                try {
+                    val bytes = if (isBase64) {
+                        Base64.decode(content, Base64.DEFAULT)
+                    } else {
+                        content.toByteArray(Charsets.UTF_8)
+                    }
+                    val saved = saveBytesToExportDir(fileName, bytes)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تم حفظ الملف في مجلد التطبيق: ${saved.name}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "فشل حفظ الملف: ${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun saveAndShareFile(
+            fileName: String,
+            content: String,
+            mimeType: String = "*/*",
+            isBase64: Boolean = false
+        ) {
+            runOnUiThread {
+                try {
+                    val bytes = if (isBase64) {
+                        Base64.decode(content, Base64.DEFAULT)
+                    } else {
+                        content.toByteArray(Charsets.UTF_8)
+                    }
+                    val saved = saveBytesToExportDir(fileName, bytes)
+                    shareFile(saved, mimeType)
+                } catch (e: Exception) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "تعذر مشاركة الملف: ${e.message}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        webView.saveState(outState)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        webView.restoreState(savedInstanceState)
+    }
+}
